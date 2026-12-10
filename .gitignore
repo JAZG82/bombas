@@ -1,0 +1,12 @@
+# Casos de proyecto confidenciales: nunca se suben
+caso_local_no_subir/
+__pycache__/
+*.pyc
+.pytest_cache/
+.hypothesis/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.spec
+*.whl

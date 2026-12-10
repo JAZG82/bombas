@@ -1,0 +1,107 @@
+name: Compilar programas
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Mínimo privilegio: solo lectura por defecto; el job de publicar pide escritura por su cuenta.
+permissions:
+  contents: read
+
+concurrency:
+  group: compilar-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Guardia de confidencialidad (no deben estar versionados los casos locales)
+        run: |
+          if git ls-files | grep -E '^caso_local_no_subir/'; then
+            echo "Hay archivos de caso local versionados: quitarlos con git rm --cached"; exit 1
+          fi
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check selector_bombas.py tests
+      - run: pytest -q
+
+  compilar:
+    needs: pruebas
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            nombre: Selector_Bombas_Windows
+          - os: macos-latest
+            nombre: Selector_Bombas_Mac_AppleSilicon
+          - os: macos-15-intel
+            nombre: Selector_Bombas_Mac_Intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-build.txt
+      - name: Compilar (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          NOMBRE: ${{ matrix.nombre }}
+        run: |
+          pyinstaller --onefile --windowed --name $env:NOMBRE selector_bombas.py
+          $p = Start-Process "dist/$env:NOMBRE.exe" -ArgumentList "--prueba" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { exit 1 }
+      - name: Compilar (Mac)
+        if: runner.os == 'macOS'
+        env:
+          NOMBRE: ${{ matrix.nombre }}
+        run: |
+          pyinstaller --windowed --name "Selector Bombas" selector_bombas.py
+          "dist/Selector Bombas.app/Contents/MacOS/Selector Bombas" --prueba
+          ditto -c -k --keepParent "dist/Selector Bombas.app" "dist/$NOMBRE.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.nombre }}
+          path: |
+            dist/*.exe
+            dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  publicar:
+    needs: compilar
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: salida
+          merge-multiple: true
+      - name: Sumas de verificación
+        run: cd salida && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Publicar descarga
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.run_number }}
+          SHA: ${{ github.sha }}
+        run: >
+          gh release create "v1.1.$RUN" salida/*
+          --title "Selector de bombas 1.1.$RUN"
+          --notes "Descarga el archivo de tu sistema. Verifica con SHA256SUMS.txt. Ver instrucciones en el README."
+          --target "$SHA"
