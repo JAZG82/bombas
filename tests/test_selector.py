@@ -222,3 +222,81 @@ def test_fuzz_pipeline(p):
         sb.verificaciones(p, s)
     except (ArithmeticError, ValueError):
         pass  # los captura calc(); lo que no debe pasar es cualquier otra excepción
+
+
+# ---------- booster en la línea: distancias, presiones y esquema ----------
+def _linea(**kw):
+    return dict(caso(), **{"arr": "ser", "boost": "linea", "np": 3, "L": 3000, "z": 60, "x2": 1000, "x3": 2000, "niv": 2, **kw})
+
+
+def test_posiciones_y_distancias():
+    p = _linea()
+    assert sb.errores_caso(p) == []
+    assert sb.posiciones(p) == [0.0, 1000.0, 2000.0]
+    pf = sb.perfil(p, sb.sistema(p))
+    assert [f["dx"] for f in pf["filas"]] == [0.0, 1000.0, 1000.0]
+
+
+def test_posiciones_deben_crecer_y_caber_en_la_linea():
+    assert any("Posición" in e for e in sb.errores_caso(_linea(x3=500)))
+    assert any("Posición" in e for e in sb.errores_caso(dict(_linea(), x3=3000)))
+    assert sb.errores_caso(dict(_linea(), boost="junto", x3=500)) == []     # solo cuentan con booster en la línea
+
+
+def test_presiones_por_bomba_son_consistentes():
+    p = _linea()
+    s = sb.sistema(p)
+    pf = sb.perfil(p, s)
+    f1, f2 = pf["filas"][0], pf["filas"][1]
+    assert abs((f1["dis_m"] - f1["suc_m"]) - s["H"] / 3) < 1e-9                  # cada bomba aporta H/N
+    assert abs(f2["suc_m"] - (f1["dis_m"] - pf["grad"] * 1000)) < 1e-9           # pérdida entre bombas
+    assert pf["pmax"] == max(f["dis_bar"] for f in pf["filas"])
+
+
+def test_bomba_muy_lejos_genera_vacio_y_se_informa():
+    p = _linea(x2=2500, x3=2900)
+    s = sb.sistema(p)
+    pf = sb.perfil(p, s)
+    assert pf["psuc_min"] < 0 and pf["filas"][1]["dmax"] < 2500
+    assert any(e == "no" for *_, e in sb.verificaciones(p, s)[-2:])
+
+
+def test_juntas_no_tienen_distancia():
+    p = dict(caso(), arr="ser", boost="junto", np=2)
+    assert sb.posiciones(p) == [0.0, 0.0]
+
+
+def test_esquema_y_svg_para_todos_los_arreglos():
+    import xml.etree.ElementTree as ET
+    for p in (_linea(), dict(caso(), arr="ser", boost="junto", np=2), dict(caso(), arr="par", np=3), dict(caso(), np=1)):
+        s = sb.sistema(p)
+        o = sb.evaluar(sb.BOMBAS[2], s, p, p["np"], p["arr"])
+        svg = sb.esquema_svg(sb.esquema(p, s, o))
+        ET.fromstring(svg)  # noqa: S314                                                     # SVG bien formado
+        assert svg.count("Bomba ") >= 1
+    assert "1.000 m" in sb.esquema_svg(sb.esquema(_linea(), sb.sistema(_linea()), o))
+
+
+def test_esquema_escapa_texto():
+    p = _linea()
+    s = sb.sistema(p)
+    o = dict(sb.evaluar(sb.BOMBAS[2], s, p, 3, "ser"), nom='<b>"X"&')
+    svg = sb.esquema_svg(sb.esquema(p, s, o))
+    assert "&lt;b&gt;" in svg and "<b>" not in svg and "&amp;" in svg
+
+
+def test_desnivel_de_cada_bomba_a_la_descarga():
+    pf = sb.perfil(_linea(), sb.sistema(_linea()))
+    assert [round(f["dz"], 6) for f in pf["filas"]] == [60.0, 40.0, 20.0]
+
+
+def test_desnivel_ingresado_cambia_la_succion_de_la_bomba_siguiente():
+    base = _linea()
+    man = dict(base, dzm="man", dz2=20.0, dz3=10.0)          # el terreno sube más rápido al comienzo
+    assert sb.errores_caso(man) == []
+    s = sb.sistema(man)
+    pf, pl = sb.perfil(man, s), sb.perfil(base, s)
+    assert [f["dz"] for f in pf["filas"]] == [60.0, 20.0, 10.0]
+    # entre B1 y B2 la línea sube 40 m (antes 20 m): la succión de B2 baja 20 m de columna
+    assert abs((pl["filas"][1]["suc_m"] - pf["filas"][1]["suc_m"]) - 20) < 1e-9
+    assert sb.perfil(dict(base, dzm="lin"), s)["filas"][1]["dz"] == pytest.approx(40.0)

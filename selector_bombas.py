@@ -93,8 +93,12 @@ CAMPOS = {
     "ls": (0, 2000, False, "Largo de succión (m)"), "ds": (20, 1500, False, "Diámetro interior de succión (mm)"),
     "kss": (0, 100, False, "K total de succión"), "nss": (2000, 20000, False, "Velocidad específica de succión"),
     "tc": (0, 3600, False, "Tiempo de cierre (s)"), "pcar": (1, 300, False, "Presión máx. de carcasa (bar)"),
+    "x2": (0, 200000, False, "Posición bomba 2 (m)"), "x3": (0, 200000, False, "Posición bomba 3 (m)"),
+    "x4": (0, 200000, False, "Posición bomba 4 (m)"),
+    "dz2": (-1000, 5000, False, "Desnivel bomba 2 a descarga (m)"), "dz3": (-1000, 5000, False, "Desnivel bomba 3 a descarga (m)"),
+    "dz4": (-1000, 5000, False, "Desnivel bomba 4 a descarga (m)"),
 }
-OPCIONES = {"arr": ("ser", "par"), "boost": ("junto", "linea"), "pn": tuple(DI), "dn": tuple(DN)}
+OPCIONES = {"arr": ("ser", "par"), "boost": ("junto", "linea"), "dzm": ("lin", "man"), "pn": tuple(DI), "dn": tuple(DN)}
 
 
 def interp(t, x):
@@ -163,6 +167,10 @@ def errores_caso(p):
                     break
         if not err and not p["ss"] > p["sl"]:
             err.append("SG sólido debe ser mayor que SG líquido")
+        if not err and p["arr"] == "ser" and p["boost"] == "linea" and p["np"] > 1:
+            xs = [0.0] + [p[k] for k in ("x2", "x3", "x4")][:p["np"] - 1]
+            if any(b <= a for a, b in zip(xs, xs[1:], strict=False)) or xs[-1] >= p["L"]:
+                err.append("Posición de las bombas: deben ir en orden creciente, dentro del largo de la línea (la bomba 1 está en 0 m)")
     except (TypeError, KeyError):
         err.append("Caso mal formado")
     return err
@@ -251,6 +259,58 @@ def etapas_en_linea(p):
     return p["np"] if p["arr"] == "ser" and p["boost"] == "linea" else 1
 
 
+def posiciones(p):
+    """Posición (m desde la bomba 1) de cada bomba en serie. Juntas, en paralelo o una sola: todas en 0."""
+    if p["arr"] == "ser" and p["boost"] == "linea":
+        return [0.0] + [float(p[k]) for k in ("x2", "x3", "x4")][:p["np"] - 1]
+    return [0.0] * p["np"]
+
+
+def _bar(s, h):
+    """Presión (bar, con signo) de una columna de h m de pulpa."""
+    return s["sg"] * 1000 * G * h / 1e5
+
+
+def desniveles(p):
+    """Desnivel (m, + = la bomba está más abajo) de cada bomba a la descarga. La bomba 1 usa el desnivel de la línea.
+    Modo 'lin': la cota sube en línea recta; modo 'man': los valores ingresados para las bombas 2 a 4."""
+    xs = posiciones(p)
+    if p["dzm"] == "man" and etapas_en_linea(p) > 1:
+        return [float(p["z"])] + [float(p[k]) for k in ("dz2", "dz3", "dz4")][:p["np"] - 1]
+    return [p["z"] * (1 - x / p["L"]) if i else float(p["z"]) for i, x in enumerate(xs)]
+
+
+def perfil(p, s):
+    """Distancias y presiones en cada bomba. Supuestos: la fricción (y las pérdidas singulares) se reparte uniforme sobre
+    el largo L, la cota entre bombas sale de los desniveles (lineal o ingresados) y todas las bombas entregan la misma
+    altura (H/N). Cada fila: x, dx (a la anterior), presión de succión/descarga (m y bar), NPSHa, distancia máxima
+    admisible a la bomba anterior y desnivel a la descarga."""
+    n = p["np"]
+    xs = posiciones(p)
+    dzs = desniveles(p)
+    su = succion(p, s, caudal_succion(s, p))
+    hp = s["H"] / (n if p["arr"] == "ser" else 1)
+    gf = (s["hf"] + s["hk"]) / p["L"]                      # m de pérdida por m de línea
+    grad = gf + p["z"] / p["L"]
+    base = (patm_kpa(p["alt"]) - pvap_kpa(p["temp"])) * 1000 / (s["sg"] * 1000 * G)
+    filas, suc, dis = [], p["niv"] - su["perdida"], None
+    for i in range(n if p["arr"] == "ser" else 1):
+        dx = xs[i] - xs[i - 1] if i else 0.0
+        dmax = None
+        if i:
+            subida = dzs[i - 1] - dzs[i]                    # cota que gana la línea entre las dos bombas
+            suc = dis - gf * dx - subida
+            if p["dzm"] == "man":
+                dmax = (dis - subida) / gf if gf > 0 else None
+            else:
+                dmax = dis / grad if grad > 0 else None     # con cota lineal la subida crece con la distancia
+        dis = suc + hp
+        filas.append({"i": i + 1, "x": xs[i], "dx": dx, "dmax": dmax, "suc_m": suc, "dis_m": dis,
+                      "suc_bar": _bar(s, suc), "dis_bar": _bar(s, dis), "npsha": base + suc, "dz": dzs[i]})
+    return {"filas": filas, "grad": grad, "hp": hp, "pmax": max(f["dis_bar"] for f in filas),
+            "psuc_min": min(f["suc_bar"] for f in filas[1:]) if len(filas) > 1 else None}
+
+
 def patm_kpa(alt):
     return 101.325 * (1 - 2.25577e-5 * alt) ** 5.25588
 
@@ -297,6 +357,8 @@ def ariete(p, s):
     else:
         dp, metodo = rho * a * v / 1e5, "Joukowsky"
     bar = presion_bar(s, s["H"] / etapas_en_linea(p))
+    if etapas_en_linea(p) > 1:
+        bar = max(bar, perfil(p, s)["pmax"])        # las bombas siguientes descargan sobre la presión residual
     return {"a": a, "tcrit": tcrit, "dp": dp, "metodo": metodo, "pop": bar, "pmax": bar + dp,
             "limite": FACTOR_ARIETE * int(p["pn"][2:])}
 
@@ -454,17 +516,25 @@ def verificaciones(p, s):
         ("Velocidad en la succión (m/s)", f(su["v"], 2), f"entre {f(su['vl'], 2)} (límite) y 3,0",
          "ok" if su["vl"] <= su["v"] <= 3 else "alerta"),
     ]
+    if etapas_en_linea(p) > 1:
+        pf = perfil(p, s)
+        d = ", ".join(fm(f["dx"], 0) for f in pf["filas"][1:])
+        filas += [("Distancia entre bombas (m)", d, "según las posiciones ingresadas", "ok"),
+                  ("Presión de succión mínima, bombas 2 a N (bar)", f(pf["psuc_min"]), "≥ 0 (sin vacío en la línea)",
+                   "ok" if pf["psuc_min"] >= 0 else "no")]
     return filas
 
 
 DEF = {"th": 50, "cw": 30, "ss": 2.7, "sl": 1.0, "d50": 100, "nl": 1, "np": 2, "arr": "ser",
        "boost": "junto", "dn": 160, "pn": "PN16", "L": 1000, "z": 30, "niv": 1, "pfin": 0,
        "fl": 1.0, "eps": 0.000007, "mu": 0.00107, "etat": 90, "marg": 20, "ks": [k[1] for k in KS],
-       "alt": 0, "temp": 20, "ls": 10, "ds": 200, "kss": 2.0, "nss": 7000, "tc": 0, "pcar": 14}
+       "alt": 0, "temp": 20, "ls": 10, "ds": 200, "kss": 2.0, "nss": 7000, "tc": 0, "pcar": 14,
+       "x2": 250, "x3": 500, "x4": 750, "dzm": "lin", "dz2": 20, "dz3": 10, "dz4": 5}
 NOM = {"ok": "Sirve", "rango": "Por rango", "alerta": "Con reparo", "no": "No sirve"}
 COLOR = {"ok": "#1d7a3c", "rango": "#0b6e69", "alerta": "#9a6400", "no": "#b3261e"}
 ARR = {"ser": "Booster (serie)", "par": "Paralelo"}
 BOOST = {"junto": "Juntas", "linea": "En la línea"}
+DZM = {"lin": "Calculado (lineal)", "man": "Ingresado"}
 SUPUESTOS = """Pérdidas: Darcy-Weisbach con Colebrook y coeficientes K. Viscosidad de pulpa: Thomas.
 
 Velocidad límite: FL·√(2gD(S−1)). FL = 1,0 es un supuesto; confirmar con el gráfico de Durand.
@@ -481,7 +551,7 @@ NPSH: NPSHa = (Patm − Pv)/(ρg) + nivel − pérdidas de succión, con el esta
 
 Golpe de ariete: velocidad de onda de Korteweg con la compresibilidad de la mezcla (Wood) y el módulo corto plazo del PE100 (1 GPa). Cierre instantáneo: Joukowsky (peor caso, cota superior). Si ingresas un tiempo de cierre mayor que 2L/a se usa Michaud. Criterio: presión de operación + sobrepresión ≤ 1,5 x PN (ocasional); confirmar con el fabricante de la tubería. No modela el perfil del terreno, la separación de columna ni el aire atrapado.
 
-Presión de carcasa: con la descarga cerrada cada bomba en serie suma su altura de cierre (de la curva a la velocidad de operación; sin curva, 1,1 x altura máxima publicada). Se compara con el límite general del caso (14 bar por defecto: bomba AH con revestimiento de goma según Weir, boletín técnico 21) o con el límite por modelo si se completa PCARCASA con la hoja de datos. Excederlo deja el modelo "Con reparo".
+Distancia entre bombas (booster en la línea): la bomba 1 está en 0 m y tú ingresas la posición de las demás. Se supone gradiente hidráulico uniforme (pérdidas + subida de cota repartidas parejo sobre el largo; no hay perfil de terreno, así que el desnivel de cada bomba a la descarga es Desnivel x (1 − posición/largo), salvo que lo ingreses) y que todas las bombas entregan la misma altura (H/N). La "distancia máxima" es hasta donde la presión de descarga alcanza a cubrir la pérdida antes de llegar a 0 bar en la succión siguiente. El esquema no está a escala vertical; el número de líneas (N° de líneas) no se dibuja: se muestra una línea.\n\nPresión de carcasa: con la descarga cerrada cada bomba en serie suma su altura de cierre (de la curva a la velocidad de operación; sin curva, 1,1 x altura máxima publicada). Se compara con el límite general del caso (14 bar por defecto: bomba AH con revestimiento de goma según Weir, boletín técnico 21) o con el límite por modelo si se completa PCARCASA con la hoja de datos. Excederlo deja el modelo "Con reparo".
 
 PN20 (PE100 SDR9) usa espesores ISO 4427; confirmar con el fabricante. No se corrige por temperatura ni por desgaste de la pared.
 
@@ -492,6 +562,152 @@ Herramienta de preselección: no reemplaza la validación del proveedor. No est�
 
 def fm(x, d=1):
     return f"{x:,.{d}f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+# ---------- esquema de la línea ----------
+def esquema(p, s, o, W=1100, H=490):
+    """Primitivas gráficas (listas de dicts) del esquema de la línea y las bombas; sirve para Tk y para SVG.
+    Esquema sin escala: la posición horizontal sí es proporcional a la distancia; la cota es solo ilustrativa."""
+    pf = perfil(p, s)
+    n, L = p["np"], p["L"]
+    out = []
+
+    def T(x, y, txt, size=11, bold=False, anchor="center", color="#222222"):
+        out.append({"t": "text", "x": x, "y": y, "txt": txt, "size": size, "bold": bold, "anchor": anchor, "color": color})
+
+    def Ln(pts, color="#333333", w=2, dash=None, arrow=False):
+        out.append({"t": "line", "pts": pts, "color": color, "w": w, "dash": dash, "arrow": arrow})
+
+    def R(x0, y0, x1, y1, fill="", color="#333333", dash=None):
+        out.append({"t": "rect", "box": (x0, y0, x1, y1), "fill": fill, "color": color, "dash": dash})
+
+    def Ov(x, y, r, fill="#dbeafe", color="#1d4ed8"):
+        out.append({"t": "oval", "box": (x - r, y - r, x + r, y + r), "fill": fill, "color": color})
+
+    serie_linea = etapas_en_linea(p) > 1
+    xl, xr = 90, W - 140
+    y0 = 160
+    pts = [(0.0, 0.0)] + ([(f["x"], p["z"] - f["dz"]) for f in pf["filas"][1:]] if serie_linea else []) + [(float(L), float(p["z"]))]
+    sv = 70 / max(1.0, max(abs(e) for _, e in pts))        # escala vertical ilustrativa
+    def Y(x):
+        for (xa, ea), (xb, eb) in zip(pts, pts[1:], strict=False):
+            if xa <= x <= xb and xb > xa:
+                return y0 - sv * (ea + (eb - ea) * (x - xa) / (xb - xa))
+        return y0 - sv * pts[-1][1]
+    dz = sv * p["z"]
+    def X(m): return xl + (xr - xl) * m / L
+
+    tit = "Esquema de la línea (horizontal proporcional a la distancia; cota ilustrativa)"
+    T(W / 2, 16, tit, 12, True)
+    # estanque
+    R(xl - 70, y0 - 70, xl - 20, y0 + 6, "#e0f2fe", "#0369a1")
+    R(xl - 70, y0 - 30, xl - 20, y0 + 6, "#7dd3fc", "#0369a1")
+    T(xl - 45, y0 + 22, "Estanque", 10)
+    T(xl - 45, y0 + 35, f"nivel {fm(p['niv'])} m", 9, color="#555555")
+    # tubería
+    Ln([(xl - 20, y0 - 3), (xl, y0 - 3)] + [(X(xx), Y(xx) - 3) for xx, _ in pts[1:]], "#475569", 4)
+    ann = f"HDPE DN{p['dn']} {p['pn']}  ·  L = {fm(L, 0)} m  ·  {fm(s['v'], 2)} m/s  ·  Q = {fm(s['Q'], 0)} m³/h"
+    T((xl + xr) / 2, y0 - dz / 2 - 78, ann, 10, color="#334155")
+    # descarga
+    R(xr, Y(L) - 28, xr + 105, Y(L) + 12, "#fef9c3", "#a16207")
+    T(xr + 52, Y(L) - 15, "Descarga", 10, True)
+    T(xr + 52, Y(L) - 2, f"+{fm(p['z'], 0)} m  ·  {fm(p['pfin'], 0)} psi", 9)
+    # bombas
+    if p["arr"] == "par" and n > 1:
+        bx = xl + 40
+        for i in range(n):
+            by = y0 - 3 + (i - (n - 1) / 2) * 52
+            Ov(bx, by, 18)
+            T(bx, by + 4, f"B{i + 1}", 10, True)
+            Ln([(bx - 18, by), (bx - 40, by), (bx - 40, y0 - 3)], "#475569", 3)
+            Ln([(bx + 18, by), (bx + 40, by), (bx + 40, y0 - 3)], "#475569", 3)
+        T(bx, y0 - 3 + (n / 2) * 52 + 4, "Bombas en paralelo (mismo punto)", 9, color="#555555")
+        pos = [(bx, y0 - 3)]
+    elif serie_linea:
+        pos = []
+        for i, f in enumerate(pf["filas"]):
+            px, py = X(f["x"]), Y(f["x"]) - 3
+            Ov(px, py, 18)
+            T(px, py + 4, f"B{i + 1}", 10, True)
+            pos.append((px, py))
+        for a, b, f in zip(pos, pos[1:], pf["filas"][1:], strict=False):          # cotas de distancia
+            yd = max(a[1], b[1]) + 52
+            Ln([(a[0], yd), (b[0], yd)], "#b45309", 1.5, arrow=True)
+            Ln([(b[0], yd), (a[0], yd)], "#b45309", 1.5, arrow=True)
+            Ln([(a[0], a[1] + 18), (a[0], yd + 6)], "#b45309", 1, (3, 3))
+            Ln([(b[0], b[1] + 18), (b[0], yd + 6)], "#b45309", 1, (3, 3))
+            T((a[0] + b[0]) / 2, yd - 9, f"{fm(f['dx'], 0)} m", 11, True, color="#b45309")
+        x_last = pf["filas"][-1]["x"]
+        if L - x_last > 0:
+            T((X(x_last) + xr) / 2, Y((x_last + L) / 2) + 24, f"{fm(L - x_last, 0)} m hasta la descarga", 9, color="#555555")
+    else:
+        w = 52
+        R(xl - 8, y0 - 3 - 30, xl + w * n + 6, y0 - 3 + 30, "", "#64748b", (4, 3))
+        pos = []
+        for i in range(n):
+            px = xl + 18 + i * w
+            Ov(px, y0 - 3, 18)
+            T(px, y0 - 3 + 4, f"B{i + 1}", 10, True)
+            pos.append((px, y0 - 3))
+        T(xl - 8, y0 + 50, "Bombas juntas en la misma estación: distancia entre ejes 0 m (no se modela)" if n > 1
+          else "Una bomba", 9, anchor="w", color="#555555")
+    # tarjetas por bomba
+    nb = len(pf["filas"]) if p["arr"] == "ser" else 1
+    nb = n if p["arr"] == "par" else nb
+    cw = min(230, (W - 40) / max(nb, 1) - 10)
+    for i in range(nb):
+        f = pf["filas"][i] if i < len(pf["filas"]) else pf["filas"][0]
+        cx = 20 + (W - 40) * (i + 0.5) / nb
+        top = 285
+        R(cx - cw / 2, top, cx + cw / 2, top + 192, "#f8fafc", "#94a3b8")
+        T(cx, top + 14, f"Bomba {i + 1}", 12, True)
+        lin = [o["nom"],
+               f"{fm(o['Qb'], 0)} m³/h  ·  {fm(o['Hb'], 0)} m agua",
+               (f"{fm(o['rpm'], 0)} rpm  ·  η {fm(o['eta'], 0)} %" if o["rpm"] else "rpm: sin curva"),
+               (f"motor {o['motor']} kW" if o["motor"] else ""),
+               f"P succión {fm(f['suc_bar'], 2)} bar",
+               f"P descarga {fm(f['dis_bar'], 2)} bar",
+               f"NPSHa {fm(f['npsha'])} m" + (f"  ·  NPSHr {fm(o['npshr'])} m" if o["npshr"] else ""),
+               f"Desnivel a la descarga {fm(f['dz'], 0)} m",
+               (f"a {fm(f['dx'], 0)} m de la bomba {i}" if (serie_linea and i) else "")]
+        k = 0
+        for j, t in enumerate(lin):
+            if t:
+                T(cx, top + 38 + k * 18, t if len(t) <= 34 else t[:33] + "…", 10, anchor="center",
+                  color=("#b91c1c" if j == 4 and f["suc_bar"] < 0 else "#222222"))
+                k += 1
+        if i < len(pos) and p["arr"] != "par":
+            Ln([pos[i], (pos[i][0], top)], "#cbd5e1", 1, (2, 3))
+    return out
+
+
+def esquema_svg(prims, W=1100, H=490):
+    """Convierte las primitivas del esquema en un SVG autocontenido."""
+    from xml.sax.saxutils import escape
+    d = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" font-family="Arial, Helvetica, sans-serif">',
+         f'<rect width="{W}" height="{H}" fill="white"/>',
+         '<defs><marker id="f" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#b45309"/></marker></defs>']
+    for g in prims:
+        if g["t"] == "line":
+            pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in g["pts"])
+            da = f' stroke-dasharray="{g["dash"][0]},{g["dash"][1]}"' if g["dash"] else ""
+            mk = ' marker-end="url(#f)"' if g["arrow"] else ""
+            d.append(f'<polyline points="{pts}" fill="none" stroke="{g["color"]}" stroke-width="{g["w"]}"{da}{mk}/>')
+        elif g["t"] in ("rect", "oval"):
+            x0, y0, x1, y1 = g["box"]
+            fill = g.get("fill") or "none"
+            if g["t"] == "rect":
+                da = f' stroke-dasharray="{g["dash"][0]},{g["dash"][1]}"' if g.get("dash") else ""
+                d.append(f'<rect x="{x0:.1f}" y="{y0:.1f}" width="{x1 - x0:.1f}" height="{y1 - y0:.1f}" fill="{fill}" stroke="{g["color"]}"{da}/>')
+            else:
+                d.append(f'<ellipse cx="{(x0 + x1) / 2:.1f}" cy="{(y0 + y1) / 2:.1f}" rx="{(x1 - x0) / 2:.1f}" ry="{(y1 - y0) / 2:.1f}" fill="{fill}" stroke="{g["color"]}" stroke-width="2"/>')
+        else:
+            anc = {"center": "middle", "w": "start", "e": "end"}.get(g["anchor"], "middle")
+            peso = ' font-weight="bold"' if g["bold"] else ""
+            d.append(f'<text x="{g["x"]:.1f}" y="{g["y"] + g["size"] * 0.35:.1f}" font-size="{g["size"] + 1}" text-anchor="{anc}" '
+                     f'fill="{g["color"]}"{peso}>{escape(g["txt"])}</text>')
+    d.append("</svg>")
+    return "\n".join(d)
 
 
 def csv_texto(t):
@@ -588,6 +804,20 @@ class App:
                                      ("r", "Resultado", 200)])
         t6 = ttk.Frame(nb, padding=6); nb.add(t6, text="Verificaciones")
         self.t_ver = self._arbol(t6, [("c", "Verificación", 330), ("v", "Valor", 110), ("k", "Criterio", 330), ("e", "Estado", 90)])
+        t7 = ttk.Frame(nb, padding=6); nb.add(t7, text="Línea y bombas")
+        bar7 = ttk.Frame(t7); bar7.pack(fill="x")
+        self.nota7 = ttk.Label(bar7, foreground="#555555", wraplength=620, justify="left")
+        self.nota7.pack(side="left", fill="x", expand=True)
+        ttk.Button(bar7, text="Exportar diagrama (SVG)…", command=self.exportar_esquema).pack(side="right")
+        self.cv7 = tk.Canvas(t7, bg="white", highlightthickness=0, height=360)
+        self.cv7.pack(fill="both", expand=True, pady=4)
+        self.cv7.bind("<Configure>", lambda e: self._esquema())
+        self.t_pos = self._arbol(t7, [("b", "Bomba", 60), ("x", "Posición m", 90), ("d", "A la anterior m", 110),
+                                      ("dm", "Distancia máx. m", 120), ("ps", "P succión bar", 100),
+                                      ("pd", "P descarga bar", 110), ("n", "NPSHa m", 80), ("dz", "Desnivel a descarga m", 150),
+                                      ("e", "Estado", 90)])
+        self.t_pos.configure(height=4)
+        self.t_pos.master.pack_configure(expand=False, fill="x")
         t4 = ttk.Frame(nb, padding=6); nb.add(t4, text="Todos los modelos")
         self.t_all = self._tabla(t4, False)
         t5 = ttk.Frame(nb, padding=6); nb.add(t5, text="Supuestos")
@@ -628,6 +858,15 @@ class App:
         campo("Caso", "pn", "Clase", {k: k for k in DI})
         for k, t in [("L", "Largo por línea (m)"), ("z", "Desnivel (m)"), ("niv", "Nivel estanque (m)"),
                      ("pfin", "Presión final (psi)")]:
+            campo("Línea", k, t)
+        ttk.Label(tabs["Línea"], text="Booster en la línea: posición de cada bomba\n(m desde la bomba 1, que está en 0 m)",
+                  foreground="#555555", justify="left").grid(row=tabs["Línea"].grid_size()[1], column=0, columnspan=2, sticky="w", pady=(10, 2))
+        for k, t in [("x2", "Posición bomba 2 (m)"), ("x3", "Posición bomba 3 (m)"), ("x4", "Posición bomba 4 (m)")]:
+            campo("Línea", k, t)
+        ttk.Label(tabs["Línea"], text="Desnivel de cada bomba a la descarga (m, + = bomba más abajo).\nBomba 1 = Desnivel de la línea.",
+                  foreground="#555555", justify="left").grid(row=tabs["Línea"].grid_size()[1], column=0, columnspan=2, sticky="w", pady=(10, 2))
+        campo("Línea", "dzm", "Desnivel de las bombas", DZM)
+        for k, t in [("dz2", "Desnivel bomba 2 (m)"), ("dz3", "Desnivel bomba 3 (m)"), ("dz4", "Desnivel bomba 4 (m)")]:
             campo("Línea", k, t)
         for k, t in [("ss", "SG sólido"), ("sl", "SG líquido"), ("d50", "d50 (µm)"), ("fl", "FL de Durand"),
                      ("mu", "Visc. agua (Pa·s)"), ("eps", "Rugosidad (m)"), ("etat", "Transmisión (%)"),
@@ -798,8 +1037,9 @@ class App:
     # ---------- cálculo ----------
     def _limpiar(self, mensaje):
         self.alerta.config(text=mensaje)
-        for t in (self.t_ops, self.t_all, self.t_dn, self.t_ver):
+        for t in (self.t_ops, self.t_all, self.t_dn, self.t_ver, self.t_pos):
             t.delete(*t.get_children())
+        self.cv7.delete("all")
         for _, v in self.kpi:
             v.config(text="–")
         self.res.config(text="")
@@ -822,6 +1062,12 @@ class App:
             al.append("Sobre 45 % de sólidos la pulpa puede ser no newtoniana: el modelo no es confiable sin reología medida.")
         if p["d50"] < 25:
             al.append("d50 bajo 25 µm: se toma HR = 1 y Durand pierde validez.")
+        if etapas_en_linea(p) > 1:
+            pf = perfil(p, s)
+            for f in pf["filas"][1:]:
+                if f["suc_bar"] < 0:
+                    al.append(f"Bomba {f['i']}: la presión cae a {fm(f['suc_bar'], 2)} bar en su succión (vacío en la línea). "
+                              f"Acércala a la bomba anterior: máximo {fm(f['dmax'], 0)} m desde ella.")
         su = succion(p, s, caudal_succion(s, p))
         if su["npsha"] <= 0:
             al.append(f"NPSH disponible negativo en la succión ({fm(su['npsha'])} m): ninguna bomba funcionará.")
@@ -892,6 +1138,58 @@ class App:
         self.res.config(text=txt + f"\nFuente: {b[10]}.", fg=COLOR[o["estado"]])
         self.actual = (b, s, o)
         self._grafico()
+        self._esquema()
+
+    def _esquema(self):
+        cv = self.cv7
+        cv.delete("all")
+        self.t_pos.delete(*self.t_pos.get_children())
+        if not getattr(self, "actual", None):
+            return
+        b, s, o = self.actual
+        p = self.p
+        pf = perfil(p, s)
+        if etapas_en_linea(p) > 1:
+            self.nota7.config(text="Distancias según las posiciones que ingresas (pestaña Línea). Supuestos: gradiente uniforme "
+                              "(sin perfil de terreno) y todas las bombas entregan la misma altura. La bomba 1 está en 0 m.")
+        elif p["arr"] == "ser" and p["np"] > 1:
+            self.nota7.config(text="Bombas juntas en la misma estación: no hay distancia entre ellas. Para distribuirlas elige "
+                              "'En la línea' en Ubicación booster e ingresa sus posiciones.")
+        else:
+            self.nota7.config(text="Sin bombas en serie: no hay distancia entre bombas que calcular.")
+        for f in pf["filas"]:
+            est = "no" if f["suc_bar"] < 0 else "ok"
+            self.t_pos.insert("", "end", values=[f"B{f['i']}", fm(f["x"], 0), fm(f["dx"], 0) if f["i"] > 1 else "–",
+                                                 fm(f["dmax"], 0) if f["dmax"] else "–", fm(f["suc_bar"], 2),
+                                                 fm(f["dis_bar"], 2), fm(f["npsha"]), fm(f["dz"], 0),
+                                                 "Cumple" if est == "ok" else "Vacío"], tags=(est,))
+        W = max(cv.winfo_width(), 700)
+        sc = W / 1100
+        for g in esquema(p, s, o):
+            if g["t"] == "text":
+                cv.create_text(g["x"] * sc, g["y"] * sc, text=g["txt"], anchor=g["anchor"], fill=g["color"],
+                               font=("TkDefaultFont", max(7, round(g["size"] * min(1, sc + 0.15))), "bold" if g["bold"] else "normal"))
+            elif g["t"] == "line":
+                cv.create_line(*[v * sc for xy in g["pts"] for v in xy], fill=g["color"], width=g["w"], dash=g["dash"],
+                               arrow="last" if g["arrow"] else None)
+            elif g["t"] == "rect":
+                cv.create_rectangle(*[v * sc for v in g["box"]], fill=g["fill"], outline=g["color"], dash=g["dash"])
+            else:
+                cv.create_oval(*[v * sc for v in g["box"]], fill=g["fill"], outline=g["color"], width=2)
+        cv.configure(scrollregion=(0, 0, W, 490 * sc))
+
+    def exportar_esquema(self):
+        if not getattr(self, "actual", None):
+            messagebox.showerror("Exportar", "Corrige las entradas antes de exportar.")
+            return
+        ruta = filedialog.asksaveasfilename(defaultextension=".svg", filetypes=[("Imagen SVG", "*.svg")])
+        if not ruta:
+            return
+        b, s, o = self.actual
+        try:
+            guardar_atomico(ruta, esquema_svg(esquema(self.p, s, o)))
+        except OSError as e:
+            messagebox.showerror("Exportar", f"No se pudo escribir el archivo.\n{e.strerror or ''}")
 
     def _grafico(self):
         cv = self.cv
